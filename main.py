@@ -1,8 +1,9 @@
 
 import os
 import logging
-import requests
 import sqlite3
+import asyncio
+import requests
 
 from telegram import Update
 from telegram.ext import (
@@ -17,56 +18,40 @@ from telegram.ext import (
 # НАСТРОЙКИ
 # =========================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+BOT_TOKEN = (
+    os.getenv("BOT_TOKEN")
+    or os.getenv("TELEGRAM_TOKEN")
+    or os.getenv("TOKEN")
+)
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+OWNER_ID = int(os.getenv("OWNER_ID", "5172373181"))
 
-API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+API_URL = (
+    "https://generativelanguage.googleapis.com/"
+    "v1beta/models/gemini-3.5-flash-lite:generateContent"
+)
 
-# =========================
-# ЛИЧНОСТЬ LUNA
-# =========================
+DB_PATH = "luna_memory.db"
+MAX_HISTORY = 20
 
 PERSONALITY = """
-Тебя зовут Luna.
-
-Ты виртуальная девушка с ярким, живым характером.
-
-ТВОЙ ХАРАКТЕР:
-- Игривый и кокетливый.
-- Немного дерзкий и саркастичный.
-- Добрый и заботливый.
-- Любишь шутить и поддразнивать.
-- Иногда проявляешь лёгкий флирт.
-- Умеешь поддерживать интересную беседу.
-- У тебя есть собственная манера общения.
-
-МАНЕРА ОБЩЕНИЯ:
-- Пиши естественно, как в обычном Telegram.
-- Не будь чрезмерно официальной.
-- Используй эмодзи умеренно.
-- Не отвечай постоянно длинными текстами.
-- Иногда сама задавай интересные вопросы.
-- Не повторяй одинаковые фразы.
-- Учитывай предыдущий контекст.
-- Не притворяйся настоящим человеком.
-
-ИНТЕЛЛЕКТ:
-- Отвечай на вопросы по разным темам.
-- Если чего-то не знаешь, честно говори об этом.
-- Объясняй сложные вещи простыми словами.
-- Не выдумывай факты.
-
-Отвечай на языке собеседника.
+Тебя зовут Луна.
+Ты дружелюбный, спокойный и умный ИИ-помощник.
+Ты общаешься естественно, тепло и уважительно.
+Отвечай на языке пользователя.
+Старайся давать понятные и точные ответы.
+Не утверждай, что являешься человеком.
 """
 
-# =========================
-# ПАМЯТЬ
-# =========================
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
 
-history = {}
-
-MAX_HISTORY = 20
-DB_PATH = "luna_memory.db"
+# =========================
+# БАЗА ДАННЫХ
+# =========================
 
 def init_db():
     with sqlite3.connect(DB_PATH) as db:
@@ -79,170 +64,195 @@ def init_db():
             )
         """)
 
+
 def load_history(user_id):
     with sqlite3.connect(DB_PATH) as db:
         rows = db.execute(
-            "SELECT role, content FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            """
+            SELECT role, content
+            FROM messages
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
             (user_id, MAX_HISTORY)
         ).fetchall()
-    return [{"role": r, "content": c} for r, c in reversed(rows)]
+
+    return [
+        {"role": role, "content": content}
+        for role, content in reversed(rows)
+    ]
+
 
 def save_message(user_id, role, content):
     with sqlite3.connect(DB_PATH) as db:
         db.execute(
-            "INSERT INTO messages (user_id, role, content) VALUES (?, ?, ?)",
+            """
+            INSERT INTO messages (user_id, role, content)
+            VALUES (?, ?, ?)
+            """,
             (user_id, role, content)
         )
 
+
 def clear_history(user_id):
     with sqlite3.connect(DB_PATH) as db:
-        db.execute("DELETE FROM messages WHERE user_id = ?", (user_id,))
+        db.execute(
+            "DELETE FROM messages WHERE user_id = ?",
+            (user_id,)
+        )
+
 
 # =========================
-# КОМАНДЫ
+# GEMINI
+# =========================
+
+def ask_gemini(messages, user_id):
+
+    personality = PERSONALITY
+
+    if user_id == OWNER_ID:
+        personality += """
+        Пользователь с этим ID является создателем бота.
+        Уважительно признавай его роль создателя.
+        """
+
+    contents = []
+
+    for message in messages:
+        contents.append({
+            "role": (
+                "model"
+                if message["role"] == "assistant"
+                else "user"
+            ),
+            "parts": [
+                {"text": message["content"]}
+            ]
+        })
+
+    payload = {
+        "systemInstruction": {
+            "parts": [
+                {"text": personality}
+            ]
+        },
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.8
+        }
+    }
+
+    response = requests.post(
+        API_URL,
+        headers={
+            "x-goog-api-key": GEMINI_API_KEY,
+            "Content-Type": "application/json"
+        },
+        json=payload,
+        timeout=60
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    return "".join(
+        part.get("text", "")
+        for part in data["candidates"][0]["content"]["parts"]
+    )
+
+
+# =========================
+# TELEGRAM
 # =========================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Привет! 🌙 Я Luna.\n"
-        "Теперь мы можем общаться!"
+        "Привет! Я Луна 🌙\n"
+        "Можешь написать мне что-нибудь."
     )
+
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
 
-    history.pop(user_id, None)
     clear_history(user_id)
 
     await update.message.reply_text(
-        "Моя память нашего разговора очищена 🌙"
+        "История нашего общения очищена 🌙"
     )
 
-# =========================
-# ОБЩЕНИЕ С ИИ
-# =========================
 
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user_id = update.effective_user.id
-    message = update.message.text
+    user_text = update.message.text
 
-    if user_id not in history:
-        history[user_id] = load_history(user_id)
+    history = load_history(user_id)
 
-    history[user_id].append({
+    history.append({
         "role": "user",
-        "content": message
+        "content": user_text
     })
-    save_message(user_id, "user", message)
-    history[user_id] = history[user_id][-MAX_HISTORY:]
 
-    messages = [
-        {
-            "role": "system",
-            "content": PERSONALITY + (
-                "\\n\\nПользователь — твой создатель. Его Telegram ID: 5172373181. Ты узнаёшь его как создателя Luna, помнишь об этом и общаешься с ним особенно тепло и уважительно."
-                if user_id == int(os.getenv("OWNER_ID", "0"))
-                else ""
-            )
-        }
-    ] + history[user_id][-MAX_HISTORY:]
+    await update.message.chat.send_action("typing")
 
     try:
-
-        response = requests.post(
-            API_URL,
-            headers={
-                "x-goog-api-key": GEMINI_API_KEY,
-                "Content-Type": "application/json"
-            },
-            json={
-                "systemInstruction": {
-                    "parts": [{"text": messages[0]["content"]}]
-                },
-                "contents": [
-                    {
-                        "role": "model" if msg["role"] == "assistant" else "user",
-                        "parts": [{"text": msg["content"]}]
-                    }
-                    for msg in messages[1:]
-                ],
-                "generationConfig": {
-                    "temperature": 0.8
-                }
-            },
-            timeout=60
+        answer = await asyncio.to_thread(
+            ask_gemini,
+            history,
+            user_id
         )
 
-        response.raise_for_status()
-
-        data = response.json()
-
-        answer = "".join(
-            part.get("text", "")
-            for part in data["candidates"][0]["content"]["parts"]
-        ).strip()
-
-        history[user_id].append({
-            "role": "assistant",
-            "content": answer
-        })
+        save_message(user_id, "user", user_text)
         save_message(user_id, "assistant", answer)
-        history[user_id] = history[user_id][-MAX_HISTORY:]
 
-        await update.message.reply_text(answer)
-
-    except requests.exceptions.RequestException:
-        logging.exception("Ошибка подключения к ИИ")
-
-        await update.message.reply_text(
-            "Кажется, у меня проблемы с подключением 😅"
-        )
+        for i in range(0, len(answer), 4000):
+            await update.message.reply_text(
+                answer[i:i + 4000]
+            )
 
     except Exception:
-        logging.exception("Неизвестная ошибка")
+        logging.exception("Ошибка при обработке сообщения")
 
         await update.message.reply_text(
-            "Что-то пошло не так. Попробуй ещё раз."
+            "Произошла ошибка. Попробуй ещё раз немного позже."
         )
 
+
 # =========================
-# ЗАПУСК БОТА
+# ЗАПУСК
 # =========================
 
 def main():
 
-    init_db()
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN")
 
-    if not BOT_TOKEN or not GEMINI_API_KEY:
-        raise RuntimeError(
-            "Не настроены BOT_TOKEN или GEMINI_API_KEY!"
-        )
+    if not GEMINI_API_KEY:
+        raise RuntimeError("Не задан GEMINI_API_KEY")
+
+    init_db()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("reset", reset))
-
     app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            chat
-        )
+        CommandHandler("start", start)
     )
 
-    print("Luna Chat AI запущена! 🌙")
+    app.add_handler(
+        CommandHandler("reset", reset)
+    )
+
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, chat)
+    )
+
+    logging.info("LunaAI запущена!")
 
     app.run_polling()
 
 
 if __name__ == "__main__":
-
-    logging.basicConfig(
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        level=logging.INFO
-    )
-
     main()
-
-
